@@ -106,8 +106,8 @@ Every emotion features organic micro-animations, lifelike eye physics, dynamic g
 ┌────────────────────┐             ┌────────────────────────┐
 │               3.3V │────────────>│ VCC                    │
 │                GND │────────────>│ GND                    │
-│         GPIO 6 (D4)│────────────>│ SDA                    │
-│         GPIO 7 (D5)│────────────>│ SCL                    │
+│             GPIO 6 │────────────>│ SDA                    │
+│             GPIO 7 │────────────>│ SCL                    │
 └────────────────────┘             └────────────────────────┘
 ```
 > [!NOTE]
@@ -134,13 +134,13 @@ Every emotion features organic micro-animations, lifelike eye physics, dynamic g
 
 3. **Build & Flash (via USB Cable):**
    - Connect your ESP32-C3 SuperMini via USB-C.
-   - Click the PlatformIO **Upload** button (checkmark icon in the status bar) or run:
+   - Click the PlatformIO **Upload** button (right-arrow `→` icon in the status bar) or run:
      ```bash
      pio run --target upload
      ```
 
 4. **Verify Boot:**
-   The OLED display will immediately illuminate with the **Idle** animated face!
+   After the brief boot splash screen, the OLED display will automatically restore your last NVS-saved face or slideshow (defaulting to the **Idle** animated face on first boot)!
 
 ---
 
@@ -156,7 +156,7 @@ Every emotion features organic micro-animations, lifelike eye physics, dynamic g
    *(Captive portal will automatically prompt you to sign in on Android / iOS).*
 3. **Controls available on the web page:**
    - Tap any emotion card to switch faces instantly.
-   - Enter a custom name in the **Birthday** card and tap **Save**.
+   - Enter a custom name in the **Birthday** card and tap **Play 🎂**.
    - Enable **Slideshow Mode** and configure custom transition timers.
    - Switch to **Torch Mode**, **Smart Clock**, or **Festive Animations**.
 
@@ -173,7 +173,7 @@ Never open your 3D-printed enclosure or connect a USB cable again!
    ```
    The compiled `.bin` file will be generated at `.pio/build/esp32-c3-devkitm-1/firmware.bin`.
 2. Open `http://192.168.4.1` on your connected browser.
-3. Scroll to the **OTA Firmware Update** section at the bottom, select the `.bin` file, and click **Update Firmware**.
+3. Scroll to the **OTA Firmware Update** section at the bottom, enter the **OTA Password** (default `88888888`), select the `.bin` file, and click **Update Firmware**.
 
 ### Method 2: Via PlatformIO Wireless Push
 Connect your computer to the `my bot` Wi-Fi network, switch to the `[env:esp32-c3-ota]` environment in `platformio.ini`, and run:

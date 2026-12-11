@@ -13,9 +13,7 @@
 #include <time.h>
 #include <sys/time.h>
 #include <Preferences.h>
-#include <Fonts/FreeSans9pt7b.h>
 #include <Fonts/FreeSansBold9pt7b.h>
-#include <Fonts/FreeSansBold12pt7b.h>
 #include <Fonts/FreeSansBold24pt7b.h>
 
 Preferences prefs;
@@ -30,7 +28,10 @@ DNSServer dnsServer;
 #define SCREEN_HEIGHT 64
 #define OLED_RESET -1
 
-// Pins as per SuperMini Pinout (D4 = GPIO6, D5 = GPIO7)
+// Set to 1 ONLY if experiencing brownout resets on unstable power rails without a bulk decoupling capacitor
+#define DISABLE_BROWNOUT 0
+
+// Pins as per ESP32-C3 SuperMini GPIO6 = SDA, GPIO7 = SCL
 #define I2C_SDA 6
 #define I2C_SCL 7
 #define SCREEN_ADDRESS 0x3C
@@ -38,10 +39,12 @@ DNSServer dnsServer;
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 
 // ==========================================
-// WI-FI ACCESS POINT CREDENTIALS
+// WI-FI ACCESS POINT & OTA CREDENTIALS
+// NOTE: Change both AP_PASS and OTA_PASS before field deployment!
 // ==========================================
 const char *AP_SSID = "my bot";
 const char *AP_PASS = "88888888";
+const char *OTA_PASS = "88888888";
 
 WebServer server(80);
 
@@ -49,6 +52,8 @@ WebServer server(80);
 String currentFace = "idle";
 String bdayName = "BUDDY";
 unsigned long lastAnimUpdate = 0;
+unsigned long bootTime = 0;
+unsigned long faceStartTime = 0;
 int animFrame = 0;
 
 // Wi-Fi Battery Saver: Auto-off after 1 minute IF NO CLIENT IS CONNECTED
@@ -446,6 +451,13 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       <div class="desc">Day, Month, Year</div>
     </div>
 
+    <!-- 2b. Smart Clock (Auto Time & Date Carousel) -->
+    <div class="card" id="card_clock" onclick="setFace('clock', 'Smart Clock (Auto)', this)">
+      <span class="emoji">⏰</span>
+      <div class="title">Smart Clock</div>
+      <div class="desc">Auto Time & Date</div>
+    </div>
+
     <!-- 3. Normal / Idle -->
     <div class="card" id="card_idle" onclick="setFace('idle', 'Normal / Blink', this)">
       <span class="emoji">👀</span>
@@ -537,13 +549,12 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
           <span class="emoji" style="margin:0; font-size:30px;">🎂</span>
           <div style="text-align:left;">
             <div class="title" style="color:#fbbf24; font-size:14px;">Happy Birthday</div>
-            <div class="desc">Screen 1: HAPPY • 2: BIRTHDAY • 3: Name</div>
+            <div class="desc">Screen 1: HAPPY • 2: BIRTHDAY • 3: Name • 4: Cake</div>
           </div>
         </div>
         <div style="display:flex; align-items:center; gap:6px;" onclick="event.stopPropagation()">
           <input type="text" id="bdayInput" maxlength="10" placeholder="NAME" value="BUDDY"
-                 style="background:rgba(9, 13, 22, 0.85); border:1px solid #fbbf24; color:#f8fafc; border-radius:8px; padding:6px 8px; font-size:13px; font-weight:800; width:110px; text-align:center; text-transform:uppercase; outline:none;"
-                 oninput="handleBdayInput(this.value)">
+                 style="background:rgba(9, 13, 22, 0.85); border:1px solid #fbbf24; color:#f8fafc; border-radius:8px; padding:6px 8px; font-size:13px; font-weight:800; width:110px; text-align:center; text-transform:uppercase; outline:none;">
           <button onclick="saveAndPlayBday()" style="background:linear-gradient(135deg, #fbbf24, #f43f5e); border:none; border-radius:8px; color:#fff; font-weight:700; padding:7px 12px; font-size:12px; cursor:pointer; box-shadow:0 0 10px rgba(251,191,36,0.3);">
             Play 🎂
           </button>
@@ -582,6 +593,29 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     </div>
   </div>
 
+  <!-- 📡 WIRELESS WEB OTA FIRMWARE UPDATE -->
+  <div class="studio-card" style="margin-top:18px; border-color:rgba(16, 185, 129, 0.35);">
+    <div style="font-weight:700; font-size:14px; color:#34d399; display:flex; align-items:center; gap:6px; margin-bottom:8px;">
+      <span>📡</span> OTA Firmware Update
+    </div>
+    <div style="display:flex; flex-direction:column; gap:8px;">
+      <input type="password" id="otaPass" placeholder="OTA Password"
+             style="background:rgba(9, 13, 22, 0.85); border:1px solid rgba(255,255,255,0.18); color:#f8fafc; border-radius:8px; padding:8px 10px; font-size:12px; outline:none;">
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+        <input type="file" id="otaFile" accept=".bin"
+               style="flex:1; min-width:160px; font-size:11px; color:var(--text-dim);">
+        <button id="otaBtn" onclick="uploadOTA()"
+                style="background:linear-gradient(135deg, #10b981, #06b6d4); border:none; border-radius:8px; color:#fff; font-weight:700; padding:8px 14px; font-size:12px; cursor:pointer;">
+          Update Firmware
+        </button>
+      </div>
+      <div id="otaProgWrap" style="display:none; background:rgba(0,0,0,0.4); border-radius:6px; height:10px; overflow:hidden;">
+        <div id="otaProgBar" style="width:0%; height:100%; background:linear-gradient(90deg, #10b981, #38bdf8); transition:width 0.15s;"></div>
+      </div>
+      <div id="otaStatus" style="font-size:11px; color:var(--text-dim);"></div>
+    </div>
+  </div>
+
   <footer>
     ESP32-C3 SuperMini • 0.96" SSD1306 (128x64) • OTA Enabled
   </footer>
@@ -590,6 +624,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     var AVAILABLE_FACES = [
       { id: 'time', name: '🕒 Digital Time (Live)' },
       { id: 'date', name: '📅 Today Date' },
+      { id: 'clock', name: '🕒 Smart Clock (Auto)' },
       { id: 'idle', name: '👀 Normal (Blink)' },
       { id: 'happy', name: '😊 Happy Smile' },
       { id: 'love', name: '😍 Love Hearts' },
@@ -617,6 +652,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     ];
     var isSlideshowActive = false;
     var dragSrcIdx = -1;
+    var playlistSaveTimer = null;
 
     function renderPlaylistUI() {
       var cont = document.getElementById('playlistList');
@@ -767,31 +803,40 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     }
 
     function sendPlaylistToESP32() {
-      var items = currentPlaylist.map(function(item) {
-        return item.face + ':' + item.duration;
-      }).join(',');
       var badge = document.getElementById('slideSavedBadge');
       if (badge) badge.innerText = 'Saving...';
-      fetch('/setslides?active=' + (isSlideshowActive ? '1' : '0') + '&items=' + encodeURIComponent(items))
-        .then(function() {
-          if (badge) {
-            badge.innerText = 'Saved ✓';
-            setTimeout(function() { if (badge) badge.innerText = ''; }, 2000);
-          }
-        })
-        .catch(function(e) {
-          console.error('Slideshow update failed:', e);
-          if (badge) badge.innerText = 'Error';
-        });
+      if (playlistSaveTimer) clearTimeout(playlistSaveTimer);
+      playlistSaveTimer = setTimeout(function() {
+        playlistSaveTimer = null;
+        var items = currentPlaylist.map(function(item) {
+          return item.face + ':' + item.duration;
+        }).join(',');
+        fetch('/setslides?active=' + (isSlideshowActive ? '1' : '0') + '&items=' + encodeURIComponent(items))
+          .then(function(r) {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            if (badge) {
+              badge.innerText = 'Saved ✓';
+              setTimeout(function() { if (badge) badge.innerText = ''; }, 2000);
+            }
+          })
+          .catch(function(e) {
+            console.error('Slideshow update failed:', e);
+            if (badge) badge.innerText = 'Error';
+          });
+      }, 500);
     }
 
     function loadSavedSlides() {
-      fetch('/getslides')
+      return fetch('/getslides')
         .then(function(r) { return r.json(); })
         .then(function(data) {
           if (data) {
             if (Array.isArray(data.slides) && data.slides.length > 0) {
               currentPlaylist = data.slides;
+            }
+            if (data.bdayName && data.bdayName.length > 0) {
+              var inp = document.getElementById('bdayInput');
+              if (inp) inp.value = data.bdayName.toUpperCase();
             }
             isSlideshowActive = !!data.active;
             renderPlaylistUI();
@@ -833,8 +878,13 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     }
 
     // Single Face Tap Mode: Turns off slideshow & locks onto tapped face!
-    function setFace(face, label, el) {
+    function setFace(face, label, el, extraQuery) {
       if (navigator.vibrate) navigator.vibrate(30);
+
+      if (playlistSaveTimer) {
+        clearTimeout(playlistSaveTimer);
+        playlistSaveTimer = null;
+      }
 
       isSlideshowActive = false;
       updateSlideshowUI();
@@ -843,12 +893,8 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       if (el) el.classList.add('selected');
       document.getElementById('currentLabel').innerText = label + ' (LOCKED)';
 
-      fetch('/set?face=' + face).catch(err => console.log(err));
-    }
-
-    function handleBdayInput(val) {
-      if (val.length > 10) val = val.substring(0, 10);
-      fetch('/setbday?name=' + encodeURIComponent(val)).catch(function(e) {});
+      var url = '/set?face=' + encodeURIComponent(face) + (extraQuery || '');
+      fetch(url).catch(err => console.log(err));
     }
 
     function saveAndPlayBday() {
@@ -858,9 +904,8 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       if (name.length === 0) name = 'BUDDY';
       if (inp) inp.value = name.toUpperCase();
 
-      handleBdayInput(name);
       var card = document.getElementById('card_birthday');
-      setFace('birthday', 'HBD ' + name.toUpperCase() + ' 🎂', card);
+      setFace('birthday', 'HBD ' + name.toUpperCase() + ' 🎂', card, '&name=' + encodeURIComponent(name));
     }
 
     function selectBirthday(el) {
@@ -869,21 +914,74 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       setFace('birthday', 'HBD ' + name.toUpperCase() + ' 🎂', el);
     }
 
-    function loadSavedBday() {
-      fetch('/getbday')
-        .then(function(r) { return r.text(); })
-        .then(function(name) {
-          if (name && name.length > 0) {
-            var inp = document.getElementById('bdayInput');
-            if (inp) inp.value = name.toUpperCase();
-          }
-        }).catch(function(e) {});
+    function uploadOTA() {
+      var pass = document.getElementById('otaPass').value;
+      var fileInp = document.getElementById('otaFile');
+      var status = document.getElementById('otaStatus');
+      var wrap = document.getElementById('otaProgWrap');
+      var bar = document.getElementById('otaProgBar');
+      var btn = document.getElementById('otaBtn');
+
+      if (!pass) {
+        status.style.color = '#f87171';
+        status.innerText = 'Please enter OTA password.';
+        return;
+      }
+      if (!fileInp.files || !fileInp.files[0]) {
+        status.style.color = '#f87171';
+        status.innerText = 'Please select a firmware .bin file.';
+        return;
+      }
+
+      var fd = new FormData();
+      fd.append('update', fileInp.files[0]);
+
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', '/update?pass=' + encodeURIComponent(pass), true);
+      xhr.setRequestHeader('X-OTA-Pass', pass);
+
+      wrap.style.display = 'block';
+      bar.style.width = '0%';
+      status.style.color = '#38bdf8';
+      status.innerText = 'Uploading firmware... 0%';
+      btn.disabled = true;
+
+      xhr.upload.onprogress = function(e) {
+        if (e.lengthComputable) {
+          var pct = Math.round((e.loaded / e.total) * 100);
+          bar.style.width = pct + '%';
+          status.innerText = 'Uploading firmware... ' + pct + '%';
+        }
+      };
+
+      xhr.onload = function() {
+        btn.disabled = false;
+        if (xhr.status === 200) {
+          bar.style.width = '100%';
+          status.style.color = '#34d399';
+          status.innerText = 'Update complete! Rebooting device...';
+        } else if (xhr.status === 401) {
+          status.style.color = '#f87171';
+          status.innerText = 'Unauthorized: Wrong OTA password.';
+        } else {
+          status.style.color = '#f87171';
+          status.innerText = 'Update failed (' + xhr.status + '): ' + xhr.responseText;
+        }
+      };
+
+      xhr.onerror = function() {
+        btn.disabled = false;
+        status.style.color = '#f87171';
+        status.innerText = 'Network error during upload.';
+      };
+
+      xhr.send(fd);
     }
 
     window.addEventListener('DOMContentLoaded', function() {
-      loadSavedSlides();
-      syncTimeWithDevice();
-      loadSavedBday();
+      loadSavedSlides().finally(function() {
+        syncTimeWithDevice();
+      });
       setInterval(syncTimeWithDevice, 30000);
     });
   </script>
@@ -1014,11 +1112,11 @@ void drawLoveFace(int frame) {
 
   // Floating mini-hearts drifting upwards in a gentle wave
   int fY1 = 52 - ((frame * 2) % 56);
-  int fX1 = 12 + (int)(sin(frame * 0.25) * 4);
+  int fX1 = 12 + (int)(sinf(frame * 0.25f) * 4.0f);
   if (fY1 >= 0 && fY1 < 56) drawHeart(fX1, fY1, 8);
 
   int fY2 = 52 - (((frame + 14) * 2) % 56);
-  int fX2 = 116 + (int)(sin((frame + 14) * 0.25) * 4);
+  int fX2 = 116 + (int)(sinf((frame + 14) * 0.25f) * 4.0f);
   if (fY2 >= 0 && fY2 < 56) drawHeart(fX2, fY2, 8);
 
   // Shy diagonal blush marks (// and \)
@@ -1154,15 +1252,18 @@ void drawSleepyFace(int frame) {
   int z2 = (frame * 2 + 14) % 40;
   int z3 = (frame * 2 + 28) % 40;
 
+  display.setTextWrap(false);
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
-  display.setCursor(92 + (int)(sin(z1 * 0.25) * 4), 32 - z1);
+  display.setCursor(92 + (int)(sinf(z1 * 0.25f) * 4.0f), 32 - z1);
   display.print("z");
-  display.setCursor(102 + (int)(sin(z2 * 0.25) * 4), 28 - z2);
+  display.setCursor(102 + (int)(sinf(z2 * 0.25f) * 4.0f), 28 - z2);
   display.print("Z");
   display.setTextSize(2);
-  display.setCursor(112 + (int)(sin(z3 * 0.25) * 4), 22 - z3);
+  display.setCursor(112 + (int)(sinf(z3 * 0.25f) * 4.0f), 22 - z3);
   display.print("Z");
+  display.setTextWrap(true);
+  display.setTextSize(1);
 
   // Tiny relaxed snoozing mouth
   display.fillCircle(58, 48, 3, SSD1306_WHITE);
@@ -1373,12 +1474,12 @@ void drawDizzyFace(int frame) {
     // Dynamic rotating spiral spokes
     for (int a = 0; a < 3; a++) {
       float ang = rad + a * 2.094f; // 120 degrees apart
-      int x1 = cx + (int)(cos(ang) * 4);
-      int y1 = cy + (int)(sin(ang) * 4);
-      int x2 = cx + (int)(cos(ang + 0.5f) * 8);
-      int y2 = cy + (int)(sin(ang + 0.5f) * 8);
-      int x3 = cx + (int)(cos(ang + 1.0f) * 13);
-      int y3 = cy + (int)(sin(ang + 1.0f) * 13);
+      int x1 = cx + (int)(cosf(ang) * 4.0f);
+      int y1 = cy + (int)(sinf(ang) * 4.0f);
+      int x2 = cx + (int)(cosf(ang + 0.5f) * 8.0f);
+      int y2 = cy + (int)(sinf(ang + 0.5f) * 8.0f);
+      int x3 = cx + (int)(cosf(ang + 1.0f) * 13.0f);
+      int y3 = cy + (int)(sinf(ang + 1.0f) * 13.0f);
       display.drawLine(cx, cy, x1, y1, SSD1306_WHITE);
       display.drawLine(x1, y1, x2, y2, SSD1306_WHITE);
       display.drawLine(x2, y2, x3, y3, SSD1306_WHITE);
@@ -1389,8 +1490,8 @@ void drawDizzyFace(int frame) {
   float starOrbit = (frame * 12) * 3.14159f / 180.0f;
   for (int s = 0; s < 3; s++) {
     float sAng = starOrbit + s * 2.094f;
-    int sx = 64 + (int)(cos(sAng) * 48);
-    int sy = 12 + (int)(sin(sAng) * 7);
+    int sx = 64 + (int)(cosf(sAng) * 48.0f);
+    int sy = 12 + (int)(sinf(sAng) * 7.0f);
 
     // Draw 4-point cartoon star
     display.drawLine(sx - 3, sy, sx + 3, sy, SSD1306_WHITE);
@@ -1417,8 +1518,8 @@ void drawTorchMode() {
 void drawBirthdayFace(int frame) {
   display.clearDisplay();
 
-  // 8.8-second loop using millis for smooth, reliable screen switching
-  unsigned long t = millis() % 8800; // 0 to 8799 ms
+  // 8.8-second loop using elapsed time from faceStartTime for smooth, reliable screen switching
+  unsigned long t = (millis() - faceStartTime) % 8800; // 0 to 8799 ms
 
   // Get active custom name (trimmed, uppercase, max 10 chars)
   String name = bdayName;
@@ -1611,142 +1712,45 @@ void drawBirthdayFace(int frame) {
 // CLOCK & DATE SLIDES (With Smooth Slide Transition)
 // ==========================================
 
-// Helper: Draw smooth circular-geometry vector digits (Any width, height, stroke)
-void drawCircularDigit(int x, int y, char c, int w, int h, int stroke) {
-  int r = w / 2;
-  int rIn = max(1, r - stroke);
-  int midY = y + h / 2;
-
-  switch (c) {
-    case '0':
-      display.fillRoundRect(x, y, w, h, r, SSD1306_WHITE);
-      display.fillRoundRect(x + stroke, y + stroke, w - 2 * stroke, h - 2 * stroke, rIn, SSD1306_BLACK);
-      break;
-
-    case '1': {
-      int barX = x + (w - stroke) / 2;
-      display.fillRoundRect(barX, y, stroke, h, max(1, stroke / 2), SSD1306_WHITE);
-      display.fillRoundRect(barX - stroke, y + 2, stroke, stroke, max(1, stroke / 2), SSD1306_WHITE);
-      break;
-    }
-
-    case '2': {
-      int topH = h * 55 / 100;
-      display.fillRoundRect(x, y, w, topH, r, SSD1306_WHITE);
-      display.fillRoundRect(x + stroke, y + stroke, w - 2 * stroke, topH - stroke, rIn, SSD1306_BLACK);
-      display.fillRect(x, y + h * 28 / 100, w * 60 / 100, h * 27 / 100, SSD1306_BLACK);
-      for (int i = 0; i < stroke; i++) {
-        display.drawLine(x + w - stroke + i, y + h * 45 / 100, x + i, y + h - stroke, SSD1306_WHITE);
-      }
-      display.fillRoundRect(x, y + h - stroke, w, stroke, max(1, stroke / 2), SSD1306_WHITE);
-      break;
-    }
-
-    case '3': {
-      int hHalf = h / 2 + 1;
-      display.fillRoundRect(x, y, w, hHalf, r, SSD1306_WHITE);
-      display.fillRoundRect(x + stroke, y + stroke, w - 2 * stroke, hHalf - 2 * stroke, rIn, SSD1306_BLACK);
-      display.fillRect(x, y + stroke, w * 55 / 100, hHalf - 2 * stroke, SSD1306_BLACK);
-      display.fillRoundRect(x, y + h - hHalf, w, hHalf, r, SSD1306_WHITE);
-      display.fillRoundRect(x + stroke, y + h - hHalf + stroke, w - 2 * stroke, hHalf - 2 * stroke, rIn, SSD1306_BLACK);
-      display.fillRect(x, y + h - hHalf + stroke, w * 55 / 100, hHalf - 2 * stroke, SSD1306_BLACK);
-      display.fillRoundRect(x + stroke, midY - stroke / 2, w / 2, stroke, max(1, stroke / 2), SSD1306_WHITE);
-      break;
-    }
-
-    case '4': {
-      int vX = x + w - stroke - 1;
-      display.fillRoundRect(vX, y, stroke, h, max(1, stroke / 2), SSD1306_WHITE);
-      int hY = y + h * 60 / 100;
-      display.fillRoundRect(x, hY, w, stroke, max(1, stroke / 2), SSD1306_WHITE);
-      for (int i = 0; i < stroke; i++) {
-        display.drawLine(x + i, hY, x + w * 40 / 100 + i, y, SSD1306_WHITE);
-      }
-      break;
-    }
-
-    case '5': {
-      int topH = h * 45 / 100;
-      int botH = h - topH + 2;
-      display.fillRoundRect(x, y, w, stroke, max(1, stroke / 2), SSD1306_WHITE);
-      display.fillRoundRect(x, y, stroke, topH, max(1, stroke / 2), SSD1306_WHITE);
-      display.fillRoundRect(x, y + h - botH, w, botH, r, SSD1306_WHITE);
-      display.fillRoundRect(x + stroke, y + h - botH + stroke, w - 2 * stroke, botH - 2 * stroke, rIn, SSD1306_BLACK);
-      display.fillRect(x, y + h - botH + stroke, w * 55 / 100, botH - 2 * stroke, SSD1306_BLACK);
-      display.fillRoundRect(x, y + h - botH, w * 70 / 100, stroke, max(1, stroke / 2), SSD1306_WHITE);
-      break;
-    }
-
-    case '6': {
-      int botH = h * 58 / 100;
-      int topH = h * 55 / 100;
-      // Top curved hook
-      display.fillRoundRect(x, y, w, topH, r, SSD1306_WHITE);
-      display.fillRoundRect(x + stroke, y + stroke, w - 2 * stroke, topH - stroke, rIn, SSD1306_BLACK);
-      display.fillRect(x + w * 45 / 100, y + stroke, w * 55 / 100, topH, SSD1306_BLACK);
-      // Bottom circular loop
-      display.fillRoundRect(x, y + h - botH, w, botH, r, SSD1306_WHITE);
-      display.fillRoundRect(x + stroke, y + h - botH + stroke, w - 2 * stroke, botH - 2 * stroke, rIn, SSD1306_BLACK);
-      // Left smooth spine
-      display.fillRoundRect(x, y + stroke, stroke, h - 2 * stroke, max(1, stroke / 2), SSD1306_WHITE);
-      break;
-    }
-
-    case '7': {
-      display.fillRoundRect(x, y, w, stroke, max(1, stroke / 2), SSD1306_WHITE);
-      for (int i = 0; i < stroke; i++) {
-        display.drawLine(x + w - stroke + i, y, x + w * 20 / 100 + i, y + h - 1, SSD1306_WHITE);
-      }
-      break;
-    }
-
-    case '8': {
-      int hHalf = h / 2 + 1;
-      display.fillRoundRect(x, y, w, hHalf, r, SSD1306_WHITE);
-      display.fillRoundRect(x + stroke, y + stroke, w - 2 * stroke, hHalf - 2 * stroke, rIn, SSD1306_BLACK);
-      display.fillRoundRect(x, y + h - hHalf, w, hHalf, r, SSD1306_WHITE);
-      display.fillRoundRect(x + stroke, y + h - hHalf + stroke, w - 2 * stroke, hHalf - 2 * stroke, rIn, SSD1306_BLACK);
-      break;
-    }
-
-    case '9': {
-      int topH = h * 58 / 100;
-      int botH = h * 55 / 100;
-      // Bottom curved hook
-      display.fillRoundRect(x, y + h - botH, w, botH, r, SSD1306_WHITE);
-      display.fillRoundRect(x + stroke, y + h - botH + stroke, w - 2 * stroke, botH - 2 * stroke, rIn, SSD1306_BLACK);
-      display.fillRect(x, y + h - botH, w * 55 / 100, botH - stroke, SSD1306_BLACK);
-      // Top circular loop
-      display.fillRoundRect(x, y, w, topH, r, SSD1306_WHITE);
-      display.fillRoundRect(x + stroke, y + stroke, w - 2 * stroke, topH - stroke, rIn, SSD1306_BLACK);
-      // Right smooth spine
-      display.fillRoundRect(x + w - stroke, y + stroke, stroke, h - 2 * stroke, max(1, stroke / 2), SSD1306_WHITE);
-      break;
-    }
-
-    case ':': {
-      int dotR = max(1, stroke / 2);
-      display.fillCircle(x + w / 2, y + h * 35 / 100, dotR, SSD1306_WHITE);
-      display.fillCircle(x + w / 2, y + h * 68 / 100, dotR, SSD1306_WHITE);
-      break;
-    }
-  }
-}
-
-// Slide 1: TIME (Clean circular font, blinking colon, AM/PM badge & live seconds)
+// Slide 1: TIME (Built-in Adafruit GFX fonts + rolling seconds animation)
 void drawSlide1_Time(int xOffset, struct tm *t) {
   display.setTextWrap(false);
   display.setTextColor(SSD1306_WHITE);
+
+  if (!timeSynced) {
+    display.setFont(&FreeSansBold24pt7b);
+    display.setTextSize(1);
+    int16_t x1, y1;
+    uint16_t w1, h1;
+    display.getTextBounds("--:--", 0, 0, &x1, &y1, &w1, &h1);
+    int tx = xOffset + (128 - (int)w1) / 2 - x1;
+    display.setCursor(tx, 38);
+    display.print("--:--");
+
+    display.setFont(NULL);
+    const char *msg = "Sync via WiFi";
+    int msgW = strlen(msg) * 6;
+    display.setCursor(xOffset + (128 - msgW) / 2, 50);
+    display.print(msg);
+    display.setTextWrap(true);
+    return;
+  }
+
+  /*
+   * Fallback Option B (Dual-Color Yellow/Blue OLED Layout — use instead of Option A only if requested):
+   * - FreeSansBold18pt7b at bigBaseY = 51, x = 2, 22, 52, 72
+   * - Colon circles r = 2 at (47, 33) and (47, 45)
+   * - AM/PM pill at (96, 20, 29, 12)
+   * - Rolling seconds box at (96, 35, 29, 21) with FreeSansBold9pt7b and top clip mask fillRect(boxX, 12, boxW, boxY - 11, SSD1306_BLACK)
+   */
 
   int h12 = t->tm_hour % 12;
   if (h12 == 0) h12 = 12;
 
   char hourBuf[4];
   char minBuf[4];
-  char secBuf[4];
   snprintf(hourBuf, sizeof(hourBuf), "%02d", h12);
   snprintf(minBuf, sizeof(minBuf), "%02d", t->tm_min);
-  snprintf(secBuf, sizeof(secBuf), "%02d", t->tm_sec);
   const char *ampm = (t->tm_hour >= 12) ? "PM" : "AM";
 
   const char *shortDays[] = { "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT" };
@@ -1754,55 +1758,130 @@ void drawSlide1_Time(int xOffset, struct tm *t) {
   int wday = (t->tm_wday >= 0 && t->tm_wday <= 6) ? t->tm_wday : 0;
   int mon  = (t->tm_mon >= 0 && t->tm_mon <= 11) ? t->tm_mon : 0;
 
-  // 1. Top Header: Day & Date banner centered (e.g. "SUN  *  08 NOV")
-  char topHeader[32];
-  snprintf(topHeader, sizeof(topHeader), "%s  *  %02d %s", shortDays[wday], t->tm_mday, shortMonths[mon]);
+  // 1. Top-Left Date + AM/PM Pill + Divider Line
+  char dateHeader[20];
+  snprintf(dateHeader, sizeof(dateHeader), "%s %02d %s", shortDays[wday], t->tm_mday, shortMonths[mon]);
+  display.setFont(NULL);
   display.setTextSize(1);
-  int headerW = strlen(topHeader) * 6;
-  int headerX = xOffset + (128 - headerW) / 2;
-  display.setCursor(headerX, 4);
-  display.print(topHeader);
+  display.setCursor(xOffset + 3, 5);
+  display.print(dateHeader);
 
-  // 2. Main Row: Balanced Circular Digits (HH : MM)
-  int digW = 17;
-  int digH = 33;
-  int digStroke = 4;
-  int yDig = 18;
-
-  // Hour digits
-  drawCircularDigit(xOffset + 8, yDig, hourBuf[0], digW, digH, digStroke);
-  drawCircularDigit(xOffset + 28, yDig, hourBuf[1], digW, digH, digStroke);
-
-  // Blinking circular colon dots (500ms ON / 500ms OFF)
-  bool colonOn = (millis() % 1000 < 500);
-  if (colonOn) {
-    display.fillCircle(xOffset + 49, yDig + 10, 2, SSD1306_WHITE);
-    display.fillCircle(xOffset + 49, yDig + 23, 2, SSD1306_WHITE);
-  }
-
-  // Minute digits
-  drawCircularDigit(xOffset + 55, yDig, minBuf[0], digW, digH, digStroke);
-  drawCircularDigit(xOffset + 75, yDig, minBuf[1], digW, digH, digStroke);
-
-  // 3. Right Side: AM/PM Pill Badge + Live Circular Seconds
-  display.fillRoundRect(xOffset + 98, 20, 24, 12, 3, SSD1306_WHITE);
+  display.fillRoundRect(xOffset + 68, 3, 22, 11, 2, SSD1306_WHITE);
   display.setTextColor(SSD1306_BLACK, SSD1306_WHITE);
-  display.setTextSize(1);
-  display.setCursor(xOffset + 104, 22);
+  display.setCursor(xOffset + 74, 5);
   display.print(ampm);
   display.setTextColor(SSD1306_WHITE);
 
-  // Live Seconds in mini circular digits
-  drawCircularDigit(xOffset + 99, 36, secBuf[0], 9, 15, 2);
-  drawCircularDigit(xOffset + 112, 36, secBuf[1], 9, 15, 2);
+  display.drawFastHLine(xOffset + 3, 17, 90, SSD1306_WHITE);
 
+  // 2. Top-Right Rolling Seconds Window (drawn BEFORE Big HH:MM so lower clip mask doesn't clip minBuf[1])
+  const int boxX = xOffset + 97;
+  const int boxY = 0;
+  const int boxW = 29;
+  const int boxH = 18;
+  const int secBaseY = boxY + 15;
+  const unsigned long SEC_ROLL_MS = 300;
+
+  static int lastSec = -1;
+  static int prevSec = 0;
+  static unsigned long secChangeMs = 0;
+
+  if (t->tm_sec != lastSec) {
+    prevSec = (lastSec == -1) ? t->tm_sec : lastSec;
+    lastSec = t->tm_sec;
+    secChangeMs = millis();
+  }
+
+  unsigned long rollElapsed = millis() - secChangeMs;
+  bool isRolling = (rollElapsed < SEC_ROLL_MS);
+  float p = isRolling ? ((float)rollElapsed / (float)SEC_ROLL_MS) : 1.0f;
+  float inv = 1.0f - p;
+  float ease = 1.0f - (inv * inv * inv); // Cubic ease-out
+  int travel = (int)(ease * 18.0f + 0.5f);
+
+  display.setFont(&FreeSansBold9pt7b);
+  display.setTextSize(1);
+
+  char newTens = '0' + (t->tm_sec / 10);
+  char oldTens = '0' + (prevSec / 10);
+  if (isRolling && oldTens != newTens) {
+    display.setCursor(boxX + 4, secBaseY + travel);
+    display.print(oldTens);
+    display.setCursor(boxX + 4, secBaseY - 18 + travel);
+    display.print(newTens);
+  } else {
+    display.setCursor(boxX + 4, secBaseY);
+    display.print(newTens);
+  }
+
+  char newOnes = '0' + (t->tm_sec % 10);
+  char oldOnes = '0' + (prevSec % 10);
+  if (isRolling && oldOnes != newOnes) {
+    display.setCursor(boxX + 15, secBaseY + travel);
+    display.print(oldOnes);
+    display.setCursor(boxX + 15, secBaseY - 18 + travel);
+    display.print(newOnes);
+  } else {
+    display.setCursor(boxX + 15, secBaseY);
+    display.print(newOnes);
+  }
+
+  // Black clip masks immediately below box and on top border before drawing border
+  display.fillRect(boxX, boxY + boxH - 1, boxW, 20, SSD1306_BLACK);
+  display.fillRect(boxX, boxY, boxW, 2, SSD1306_BLACK);
+  display.drawRoundRect(boxX, boxY, boxW, boxH, 3, SSD1306_WHITE);
+
+  // 3. Option A (Ultra Big): HH : MM in FreeSansBold24pt7b
+  const int bigBaseY = 58;
+  display.setFont(&FreeSansBold24pt7b);
+  display.setTextSize(1);
+  display.setCursor(xOffset + 3, bigBaseY);
+  display.print(hourBuf[0]);
+  display.setCursor(xOffset + 30, bigBaseY);
+  display.print(hourBuf[1]);
+  display.setCursor(xOffset + 70, bigBaseY);
+  display.print(minBuf[0]);
+  display.setCursor(xOffset + 97, bigBaseY);
+  display.print(minBuf[1]);
+
+  if ((millis() % 1000) < 500) {
+    display.fillCircle(xOffset + 63, 35, 3, SSD1306_WHITE);
+    display.fillCircle(xOffset + 63, 50, 3, SSD1306_WHITE);
+  }
+
+  display.setFont(NULL);
   display.setTextWrap(true);
 }
 
-// Slide 2: DATE (Circular font numbers, elegant badge & pearl separator)
+// Slide 2: DATE (Built-in Adafruit GFX fonts, pill badge & pearl separator)
 void drawSlide2_Date(int xOffset, struct tm *t) {
   display.setTextWrap(false);
   display.setTextColor(SSD1306_WHITE);
+
+  if (!timeSynced) {
+    const char *unsyncedLabel = "CLOCK UNSYNCED";
+    int badgeW = strlen(unsyncedLabel) * 6 + 14;
+    int badgeX = xOffset + (128 - badgeW) / 2;
+    display.fillRoundRect(badgeX, 2, badgeW, 12, 3, SSD1306_WHITE);
+    display.setTextColor(SSD1306_BLACK, SSD1306_WHITE);
+    display.setTextSize(1);
+    display.setCursor(badgeX + 7, 4);
+    display.print(unsyncedLabel);
+    display.setTextColor(SSD1306_WHITE);
+
+    const char *msg = "Connect to WiFi";
+    int msgW = strlen(msg) * 6;
+    display.setCursor(xOffset + (128 - msgW) / 2, 32);
+    display.print(msg);
+
+    display.drawFastHLine(xOffset + 10, 60, 48, SSD1306_WHITE);
+    display.fillCircle(xOffset + 64, 60, 2, SSD1306_WHITE);
+    display.drawFastHLine(xOffset + 70, 60, 48, SSD1306_WHITE);
+
+    display.setFont(NULL);
+    display.setTextWrap(true);
+    return;
+  }
 
   const char *fullMonths[] = {
     "January", "February", "March", "April", "May", "June",
@@ -1828,30 +1907,36 @@ void drawSlide2_Date(int xOffset, struct tm *t) {
   display.print(dayName);
   display.setTextColor(SSD1306_WHITE);
 
-  // 2. Middle Left: Big Circular Day of Month (e.g. 08)
+  // 2. Middle Left: Big 2-digit Day of Month (FreeSansBold24pt7b)
   char dayBuf[4];
   snprintf(dayBuf, sizeof(dayBuf), "%02d", t->tm_mday);
-  drawCircularDigit(xOffset + 14, 18, dayBuf[0], 18, 33, 4);
-  drawCircularDigit(xOffset + 36, 18, dayBuf[1], 18, 33, 4);
-
-  // 3. Middle Right: Full Month Name & Year in Circular Digits
+  display.setFont(&FreeSansBold24pt7b);
   display.setTextSize(1);
-  display.setCursor(xOffset + 63, 20);
+  display.setCursor(xOffset + 4, 52);
+  display.print(dayBuf[0]);
+  display.setCursor(xOffset + 31, 52);
+  display.print(dayBuf[1]);
+
+  // 3. Middle Right: Full Month Name (5x7) & Year (FreeSansBold9pt7b, 12px spacing)
+  display.setFont(NULL);
+  display.setTextSize(1);
+  display.setCursor(xOffset + 66, 24);
   display.print(fullMonths[mon]);
 
-  // Year in circular digits
   char yearBuf[6];
   snprintf(yearBuf, sizeof(yearBuf), "%04d", year);
-  drawCircularDigit(xOffset + 63, 33, yearBuf[0], 10, 16, 2);
-  drawCircularDigit(xOffset + 77, 33, yearBuf[1], 10, 16, 2);
-  drawCircularDigit(xOffset + 91, 33, yearBuf[2], 10, 16, 2);
-  drawCircularDigit(xOffset + 105, 33, yearBuf[3], 10, 16, 2);
+  display.setFont(&FreeSansBold9pt7b);
+  for (int i = 0; i < 4; i++) {
+    display.setCursor(xOffset + 66 + i * 12, 48);
+    display.print(yearBuf[i]);
+  }
 
-  // 4. Bottom: Decorative separator with center pearl
-  display.drawFastHLine(xOffset + 10, 56, 48, SSD1306_WHITE);
-  display.fillCircle(xOffset + 64, 56, 2, SSD1306_WHITE);
-  display.drawFastHLine(xOffset + 70, 56, 48, SSD1306_WHITE);
+  // 4. Bottom: Decorative separator with center pearl at y = 60
+  display.drawFastHLine(xOffset + 10, 60, 48, SSD1306_WHITE);
+  display.fillCircle(xOffset + 64, 60, 2, SSD1306_WHITE);
+  display.drawFastHLine(xOffset + 70, 60, 48, SSD1306_WHITE);
 
+  display.setFont(NULL);
   display.setTextWrap(true);
 }
 
@@ -1868,8 +1953,8 @@ void drawSlide2_Date(int xOffset, struct tm *t) {
 void drawDiwaliFace(int frame) {
   display.clearDisplay();
 
-  // 11.0 second complete cycle using millis (smooth 25 FPS time-base)
-  unsigned long t = millis() % 11000; // 0 to 10999 ms
+  // 11.0 second complete cycle using elapsed time from faceStartTime (smooth 25 FPS time-base)
+  unsigned long t = (millis() - faceStartTime) % 11000; // 0 to 10999 ms
 
   if (t < 2200) {
     // ========================================================
@@ -1961,15 +2046,15 @@ void drawDiwaliFace(int frame) {
 
     // 5. SLOW-MOTION FLICKERING FLAME
     // Slow, realistic breathing motion (~1.2 Hz)
-    float sway = 2.4f * sin(dt * 0.0035f) + 0.8f * sin(dt * 0.008f);
-    float flameH = 18.0f + 3.0f * sin(dt * 0.005f); // Flame stretches & breathes
+    float sway = 2.4f * sinf(dt * 0.0035f) + 0.8f * sinf(dt * 0.008f);
+    float flameH = 18.0f + 3.0f * sinf(dt * 0.005f); // Flame stretches & breathes
     int wickY = cy - 10; // Top of wick
 
     // Draw realistic almond/teardrop shaped flame
     for (int h = 0; h <= (int)flameH; h++) {
       float v = (float)h / flameH; // 0.0 (base) to 1.0 (apex)
       // Teardrop width: widest at lower 35%, tapers to apex at top
-      float w = 5.6f * sin(v * 3.14159f) * (1.3f - 0.6f * v);
+      float w = 5.6f * sinf(v * 3.14159f) * (1.3f - 0.6f * v);
       int fx = cx + (int)(sway * v * v); // Tip sways more than base
       int fy = wickY - h;
 
@@ -1986,12 +2071,12 @@ void drawDiwaliFace(int frame) {
     }
 
     // 6. Radiant Glowing Halo (Pulsing Light Aura around flame)
-    int auraR = 15 + (int)(3.0f * sin(dt * 0.006f));
+    int auraR = 15 + (int)(3.0f * sinf(dt * 0.006f));
     int auraY = wickY - 7;
     for (int a = 0; a < 16; a++) {
       float ang = a * 0.3927f;
-      int ax = cx + (int)(auraR * cos(ang));
-      int ay = auraY + (int)(auraR * 0.82f * sin(ang));
+      int ax = cx + (int)(auraR * cosf(ang));
+      int ay = auraY + (int)(auraR * 0.82f * sinf(ang));
       if ((frame + a) % 2 == 0 && ax >= 0 && ax < 128 && ay >= 0 && ay < 64) {
         display.drawPixel(ax, ay, SSD1306_WHITE);
       }
@@ -2031,8 +2116,8 @@ void drawDiwaliFace(int frame) {
         float dist = 7.0f * ((i == maxPetals - 1) ? (p1 * 8.0f - i) : 1.0f);
         if (dist > 7.0f) dist = 7.0f;
 
-        int px = cx + (int)(dist * cos(ang));
-        int py = cy + (int)(dist * 0.85f * sin(ang));
+        int px = cx + (int)(dist * cosf(ang));
+        int py = cy + (int)(dist * 0.85f * sinf(ang));
         display.fillCircle(px, py, 2, SSD1306_WHITE);
       }
     }
@@ -2049,12 +2134,12 @@ void drawDiwaliFace(int frame) {
       int peakLen = (int)(13.0f + 8.0f * p2); // Extends to 21px
       for (int i = 0; i < 8; i++) {
         float ang = i * 0.7854f + 0.3927f; // Offset by 22.5 deg
-        int kx = cx + (int)(peakLen * cos(ang));
-        int ky = cy + (int)(peakLen * 0.85f * sin(ang));
+        int kx = cx + (int)(peakLen * cosf(ang));
+        int ky = cy + (int)(peakLen * 0.85f * sinf(ang));
 
         // Draw radial peak line
-        int inX = cx + (int)(ring1R * cos(ang));
-        int inY = cy + (int)(ring1R * 0.85f * sin(ang));
+        int inX = cx + (int)(ring1R * cosf(ang));
+        int inY = cy + (int)(ring1R * 0.85f * sinf(ang));
         display.drawLine(inX, inY, kx, ky, SSD1306_WHITE);
         display.fillCircle(kx, ky, 1, SSD1306_WHITE);
       }
@@ -2070,10 +2155,10 @@ void drawDiwaliFace(int frame) {
         if (i < numLines) {
           float ang1 = i * 0.7854f + 0.3927f;
           float ang2 = (i + 1) * 0.7854f + 0.3927f;
-          int xA = cx + (int)(21 * cos(ang1));
-          int yA = cy + (int)(21 * 0.85f * sin(ang1));
-          int xB = cx + (int)(21 * cos(ang2));
-          int yB = cy + (int)(21 * 0.85f * sin(ang2));
+          int xA = cx + (int)(21 * cosf(ang1));
+          int yA = cy + (int)(21 * 0.85f * sinf(ang1));
+          int xB = cx + (int)(21 * cosf(ang2));
+          int yB = cy + (int)(21 * 0.85f * sinf(ang2));
           display.drawLine(xA, yA, xB, yB, SSD1306_WHITE);
         }
       }
@@ -2082,8 +2167,8 @@ void drawDiwaliFace(int frame) {
       int sweepAngle = (int)(p3 * 360.0f);
       for (int deg = 0; deg < sweepAngle; deg += 6) {
         float rad = deg * 0.01745f;
-        int rx = cx + (int)(25 * cos(rad));
-        int ry = cy + (int)(25 * 0.85f * sin(rad));
+        int rx = cx + (int)(25 * cosf(rad));
+        int ry = cy + (int)(25 * 0.85f * sinf(rad));
         display.drawPixel(rx, ry, SSD1306_WHITE);
       }
     }
@@ -2096,8 +2181,8 @@ void drawDiwaliFace(int frame) {
       for (int i = 0; i < 16; i++) {
         if (i < numDots) {
           float ang = i * 0.3927f;
-          int dx = cx + (int)(29 * cos(ang));
-          int dy = cy + (int)(29 * 0.85f * sin(ang));
+          int dx = cx + (int)(29 * cosf(ang));
+          int dy = cy + (int)(29 * 0.85f * sinf(ang));
           if (dx >= 0 && dx < 128 && dy >= 0 && dy < 64) {
             display.drawPixel(dx, dy, SSD1306_WHITE);
           }
@@ -2127,25 +2212,25 @@ void drawDiwaliFace(int frame) {
     // 8 Petals
     for (int i = 0; i < 8; i++) {
       float ang = i * 0.7854f;
-      int px = cx + (int)(18 * cos(ang));
-      int py = cy + (int)(18 * 0.85f * sin(ang));
+      int px = cx + (int)(18 * cosf(ang));
+      int py = cy + (int)(18 * 0.85f * sinf(ang));
       display.fillCircle(px, py, 2, SSD1306_WHITE);
 
       // Star peak lines
       float a1 = i * 0.7854f + 0.3927f;
       float a2 = (i + 1) * 0.7854f + 0.3927f;
-      int xA = cx + (int)(21 * cos(a1));
-      int yA = cy + (int)(21 * 0.85f * sin(a1));
-      int xB = cx + (int)(21 * cos(a2));
-      int yB = cy + (int)(21 * 0.85f * sin(a2));
+      int xA = cx + (int)(21 * cosf(a1));
+      int yA = cy + (int)(21 * 0.85f * sinf(a1));
+      int xB = cx + (int)(21 * cosf(a2));
+      int yB = cy + (int)(21 * 0.85f * sinf(a2));
       display.drawLine(xA, yA, xB, yB, SSD1306_WHITE);
     }
 
     // 16 Outer Sacred Pearls
     for (int i = 0; i < 16; i++) {
       float ang = i * 0.3927f;
-      int dx = cx + (int)(29 * cos(ang));
-      int dy = cy + (int)(29 * 0.85f * sin(ang));
+      int dx = cx + (int)(29 * cosf(ang));
+      int dy = cy + (int)(29 * 0.85f * sinf(ang));
       if (dx >= 0 && dx < 128 && dy >= 0 && dy < 64) {
         display.drawPixel(dx, dy, SSD1306_WHITE);
       }
@@ -2157,8 +2242,8 @@ void drawDiwaliFace(int frame) {
     display.drawFastVLine(cx, cy - 3, 4, SSD1306_WHITE);            // Wick
 
     // Flickering slow flame
-    float sway = 1.8f * sin(millis() * 0.005f);
-    int flameH = 9 + (int)(2.0f * sin(millis() * 0.007f));
+    float sway = 1.8f * sinf((millis() - faceStartTime) * 0.005f);
+    int flameH = 9 + (int)(2.0f * sinf((millis() - faceStartTime) * 0.007f));
     display.fillTriangle(cx + (int)sway, cy - 3 - flameH, cx - 3, cy - 3, cx + 3, cy - 3, SSD1306_WHITE);
     display.drawPixel(cx + (int)sway, cy - 4 - flameH, SSD1306_WHITE);
 
@@ -2189,8 +2274,8 @@ void drawDiwaliFace(int frame) {
 void drawRamFace(int frame) {
   display.clearDisplay();
 
-  // Smooth 25 FPS time-base using millis (6.8 second complete loop)
-  unsigned long t = millis() % 6800; // 0 to 6799 ms
+  // Smooth 25 FPS time-base using elapsed time from faceStartTime (6.8 second complete loop)
+  unsigned long t = (millis() - faceStartTime) % 6800; // 0 to 6799 ms
 
   // Ram Ji Position on LEFT
   const int bx = 14; // Base X
@@ -2421,7 +2506,7 @@ void drawRamFace(int frame) {
     int arrowHeadX = 36 + (int)(progress * 66.0f);
 
     // Aerodynamic trajectory: gentle subtle arc in flight, rising towards explosion point
-    int arrowY = 32 - (int)(10.0f * sin(progress * 1.57f)); // Rises smoothly from 32 to 22
+    int arrowY = 32 - (int)(10.0f * sinf(progress * 1.57f)); // Rises smoothly from 32 to 22
 
     // Double-thick 20px straight golden shaft
     display.drawFastHLine(arrowHeadX - 20, arrowY, 20, SSD1306_WHITE);
@@ -2468,8 +2553,8 @@ void drawRamFace(int frame) {
       // Flash spikes
       for (int a = 0; a < 8; a++) {
         float ang = a * 0.785f;
-        int sx = cx + (int)((flashR + 4) * cos(ang));
-        int sy = cy + (int)((flashR + 4) * sin(ang));
+        int sx = cx + (int)((flashR + 4) * cosf(ang));
+        int sy = cy + (int)((flashR + 4) * sinf(ang));
         display.drawLine(cx, cy, sx, sy, SSD1306_WHITE);
       }
 
@@ -2483,8 +2568,8 @@ void drawRamFace(int frame) {
       // 16 radial streaming firework arms
       for (int i = 0; i < 16; i++) {
         float ang = i * 0.3927f; // 2 * PI / 16
-        float vx = cos(ang);
-        float vy = sin(ang);
+        float vx = cosf(ang);
+        float vy = sinf(ang);
 
         // Organic speed variation across arms
         float spd = 0.85f + 0.3f * ((i * 7) % 5) / 4.0f;
@@ -2541,7 +2626,7 @@ void drawRamFace(int frame) {
 
       for (int i = 0; i < 22; i++) {
         // Spread across firework area
-        int sx = cx - 24 + ((i * 11) % 52) + (int)(2.0f * sin(i * 1.3f + frame * 0.4f));
+        int sx = cx - 24 + ((i * 11) % 52) + (int)(2.0f * sinf(i * 1.3f + frame * 0.4f));
         int sy = cy + 2 + (int)(fallProg * (24.0f + ((i * 5) % 18)));
 
         if (sx >= 0 && sx < 128 && sy >= 0 && sy < 54) {
@@ -2978,6 +3063,7 @@ void handleSlideshow() {
       inTransition = false;
       currentSlideIndex = transitionToIndex;
       slideStartTime = now;
+      faceStartTime = now;
       renderFaceByName(playlist[currentSlideIndex].face);
     } else {
       // Calculate cubic easing
@@ -2997,6 +3083,7 @@ void handleSlideshow() {
         renderFaceByName(playlist[transitionFromIndex].face);
         memcpy(slideBufA, display.getBuffer(), 1024);
 
+        faceStartTime = now;
         renderFaceByName(playlist[transitionToIndex].face);
         memcpy(slideBufB, display.getBuffer(), 1024);
 
@@ -3005,6 +3092,7 @@ void handleSlideshow() {
         renderSlideTransition(0);
       } else {
         slideStartTime = now;
+        faceStartTime = now;
         renderFaceByName(playlist[currentSlideIndex].face);
       }
     } else {
@@ -3022,62 +3110,143 @@ void renderCurrentFace() {
   } else {
     renderFaceByName(currentFace);
   }
+
+  // Top-right Wi-Fi status dot (suppressed on clean faces in both single & slideshow modes)
+  const String &activeFace = (slideshowActive && playlistCount > 0) ? playlist[currentSlideIndex].face : currentFace;
+  if (wifiEnabled && !inTransition &&
+      activeFace != "time" && activeFace != "date" && activeFace != "clock" &&
+      activeFace != "ram" && activeFace != "diwali" && activeFace != "birthday" &&
+      activeFace != "torch" && activeFace != "pixel_test") {
+    if (WiFi.softAPgetStationNum() > 0) {
+      display.fillCircle(124, 4, 2, SSD1306_WHITE);
+    } else if ((animFrame % 4) < 2) {
+      display.fillCircle(124, 4, 2, SSD1306_WHITE);
+    }
+  }
+
   display.display();
+}
+
+// ==========================================
+// INPUT VALIDATION & JSON ESCAPING HELPERS
+// ==========================================
+bool isValidFace(const String &f) {
+  return (f == "idle" || f == "happy" || f == "love" || f == "wink" ||
+          f == "cool" || f == "sleepy" || f == "angry" || f == "sad" ||
+          f == "surprised" || f == "laughing" || f == "confused" || f == "dizzy" ||
+          f == "birthday" || f == "diwali" || f == "ram" || f == "fireworks" ||
+          f == "time" || f == "date" || f == "clock" || f == "torch" || f == "pixel_test");
+}
+
+String escapeJson(const String &s) {
+  String out;
+  out.reserve(s.length() + 4);
+  for (unsigned int i = 0; i < s.length(); i++) {
+    char c = s.charAt(i);
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += c;
+    } else if (c == '\n') {
+      out += "\\n";
+    } else if (c == '\r') {
+      out += "\\r";
+    } else if (c == '\t') {
+      out += "\\t";
+    } else if ((unsigned char)c >= 0x20) {
+      out += c;
+    }
+  }
+  return out;
 }
 
 // ==========================================
 // NVS SETTINGS: Persistent Save / Load
 // ==========================================
 void saveSettings() {
-  prefs.begin("mybot", false); // false = read-write
-  prefs.putString("face", currentFace);
-  prefs.putBool("slideshow", slideshowActive);
-  prefs.putString("bdayName", bdayName);
-  // Save full playlist as compact string: "face:dur,face:dur,..."
+  // Build compact playlist string: "face:dur,face:dur,..."
   String pl = "";
   for (int i = 0; i < playlistCount; i++) {
     if (i > 0) pl += ",";
     pl += playlist[i].face + ":" + String(playlist[i].durationSec);
   }
-  prefs.putString("playlist", pl);
+
+  prefs.begin("mybot", false); // false = read-write
+  bool changed = false;
+  if (!prefs.isKey("face") || prefs.getString("face", "") != currentFace) {
+    prefs.putString("face", currentFace);
+    changed = true;
+  }
+  if (!prefs.isKey("slideshow") || prefs.getBool("slideshow", false) != slideshowActive) {
+    prefs.putBool("slideshow", slideshowActive);
+    changed = true;
+  }
+  if (!prefs.isKey("bdayName") || prefs.getString("bdayName", "") != bdayName) {
+    prefs.putString("bdayName", bdayName);
+    changed = true;
+  }
+  if (!prefs.isKey("playlist") || prefs.getString("playlist", "") != pl) {
+    prefs.putString("playlist", pl);
+    changed = true;
+  }
   prefs.end();
-  Serial.printf("[NVS] Settings saved: face=%s slideshow=%d playlist=%s\n",
-                currentFace.c_str(), slideshowActive, pl.c_str());
+
+  if (changed) {
+    Serial.printf("[NVS] Settings saved: face=%s slideshow=%d playlist=%s\n",
+                  currentFace.c_str(), slideshowActive, pl.c_str());
+  }
 }
 
 void loadSettings() {
   prefs.begin("mybot", true); // true = read-only
-  currentFace    = prefs.getString("face", "idle");
+  currentFace     = prefs.getString("face", "idle");
   slideshowActive = prefs.getBool("slideshow", false);
   bdayName        = prefs.getString("bdayName", "BUDDY");
   String pl       = prefs.getString("playlist", "");
   prefs.end();
 
-  // Parse playlist string
+  if (!isValidFace(currentFace)) {
+    currentFace = "idle";
+  }
+
+  // Parse playlist string safely with face allowlist and 1..60s duration clamp
   if (pl.length() > 0) {
-    playlistCount = 0;
+    SlideItem loaded[MAX_SLIDES];
+    int loadedCount = 0;
     int start = 0;
-    while (start < (int)pl.length() && playlistCount < MAX_SLIDES) {
+    while (start < (int)pl.length() && loadedCount < MAX_SLIDES) {
       int comma = pl.indexOf(',', start);
       String token = (comma == -1) ? pl.substring(start) : pl.substring(start, comma);
       token.trim();
       if (token.length() > 0) {
         int colon = token.indexOf(':');
         if (colon != -1) {
-          playlist[playlistCount].face        = token.substring(0, colon);
-          playlist[playlistCount].durationSec = token.substring(colon + 1).toInt();
-          if (playlist[playlistCount].durationSec < 1) playlist[playlistCount].durationSec = 3;
-          playlistCount++;
+          String f = token.substring(0, colon);
+          f.trim();
+          if (isValidFace(f)) {
+            int dur = token.substring(colon + 1).toInt();
+            if (dur < 1) dur = 1;
+            if (dur > 60) dur = 60;
+            loaded[loadedCount].face = f;
+            loaded[loadedCount].durationSec = dur;
+            loadedCount++;
+          }
         }
       }
       if (comma == -1) break;
       start = comma + 1;
     }
+    if (loadedCount > 0) {
+      playlistCount = loadedCount;
+      for (int i = 0; i < playlistCount; i++) {
+        playlist[i] = loaded[i];
+      }
+    }
   }
 
+  faceStartTime = millis();
   if (slideshowActive) {
     currentSlideIndex = 0;
-    slideStartTime    = millis();
+    slideStartTime    = faceStartTime;
     inTransition      = false;
   }
   Serial.printf("[NVS] Loaded: face=%s slideshow=%d playlistCount=%d\n",
@@ -3087,12 +3256,18 @@ void loadSettings() {
 // ==========================================
 // WEB SERVER HANDLERS
 // ==========================================
-void handleRoot() { server.send(200, "text/html", INDEX_HTML); }
+void handleRoot() { server.send_P(200, "text/html", INDEX_HTML); }
 
 // Single Face Selector: Stops slideshow, locks face, and saves to NVS
 void handleSetFace() {
   if (server.hasArg("face")) {
-    currentFace = server.arg("face");
+    String requestedFace = server.arg("face");
+    requestedFace.trim();
+    if (!isValidFace(requestedFace)) {
+      server.send(400, "text/plain", "Invalid face parameter");
+      return;
+    }
+    currentFace = requestedFace;
     if (server.hasArg("name")) {
       String n = server.arg("name");
       n.trim();
@@ -3101,6 +3276,7 @@ void handleSetFace() {
     }
     slideshowActive = false;
     animFrame = 0;
+    faceStartTime = millis();
     saveSettings(); // <<< Persistent save to NVS flash!
     Serial.printf("[WEB] Emotion set to: %s (Single Mode) — Saved to NVS\n", currentFace.c_str());
     server.send(200, "text/plain", "OK: " + currentFace);
@@ -3130,47 +3306,65 @@ void handleSetSlides() {
     if (slideshowActive) {
       currentSlideIndex = 0;
       slideStartTime = millis();
+      faceStartTime = slideStartTime;
       inTransition = false;
     }
   }
   if (server.hasArg("items")) {
     String itemsStr = server.arg("items");
-    playlistCount = 0;
+    SlideItem parsed[MAX_SLIDES];
+    int parsedCount = 0;
     int start = 0;
-    while (start < (int)itemsStr.length() && playlistCount < MAX_SLIDES) {
+    while (start < (int)itemsStr.length() && parsedCount < MAX_SLIDES) {
       int comma = itemsStr.indexOf(',', start);
       String token = (comma == -1) ? itemsStr.substring(start) : itemsStr.substring(start, comma);
       token.trim();
       if (token.length() > 0) {
         int colon = token.indexOf(':');
         if (colon != -1) {
-          playlist[playlistCount].face = token.substring(0, colon);
-          playlist[playlistCount].durationSec = token.substring(colon + 1).toInt();
-          if (playlist[playlistCount].durationSec < 1) playlist[playlistCount].durationSec = 3;
-          playlistCount++;
+          String f = token.substring(0, colon);
+          f.trim();
+          if (isValidFace(f)) {
+            int dur = token.substring(colon + 1).toInt();
+            if (dur < 1) dur = 1;
+            if (dur > 60) dur = 60;
+            parsed[parsedCount].face = f;
+            parsed[parsedCount].durationSec = dur;
+            parsedCount++;
+          }
         }
       }
       if (comma == -1) break;
       start = comma + 1;
     }
-    currentSlideIndex = 0;
-    slideStartTime = millis();
-    inTransition = false;
-    Serial.printf("[SLIDESHOW] Loaded %d slides. Active: %d\n", playlistCount, slideshowActive);
+    if (parsedCount > 0) {
+      playlistCount = parsedCount;
+      for (int i = 0; i < playlistCount; i++) {
+        playlist[i] = parsed[i];
+      }
+      currentSlideIndex = 0;
+      slideStartTime = millis();
+      faceStartTime = slideStartTime;
+      inTransition = false;
+      Serial.printf("[SLIDESHOW] Loaded %d slides. Active: %d\n", playlistCount, slideshowActive);
+    } else {
+      Serial.println("[SLIDESHOW] No valid slides parsed; keeping previous playlist.");
+    }
   }
   saveSettings(); // <<< Persistent save to NVS flash!
   server.send(200, "text/plain", "OK: Slides Updated & Saved");
 }
 
-// Get Current Slideshow & Active Mode (For Web UI sync across reboots & reloads)
+// Get Current Slideshow, Birthday Name & Active Mode (For Web UI sync across reboots & reloads)
 void handleGetSlides() {
   String json = "{\"active\":";
   json += (slideshowActive ? "true" : "false");
-  json += ",\"currentFace\":\"" + currentFace + "\"";
+  json += ",\"currentFace\":\"" + escapeJson(currentFace) + "\"";
+  json += ",\"bdayName\":\"" + escapeJson(bdayName) + "\"";
   json += ",\"slides\":[";
   for (int i = 0; i < playlistCount; i++) {
     if (i > 0) json += ",";
-    json += "{\"face\":\"" + playlist[i].face + "\",\"duration\":" + String(playlist[i].durationSec) + "}";
+    json += "{\"face\":\"" + escapeJson(playlist[i].face) + "\",\"duration\":" + String(playlist[i].durationSec) + "}";
   }
   json += "]}";
   server.send(200, "application/json", json);
@@ -3180,10 +3374,10 @@ void handleGetSlides() {
 // Handle Time Sync from User Phone / Browser
 void handleSyncTime() {
   if (server.hasArg("epoch")) {
-    time_t epoch = (time_t)server.arg("epoch").toInt();
+    time_t epoch = (time_t)strtoll(server.arg("epoch").c_str(), nullptr, 10);
     long tzOffsetSec = 0;
     if (server.hasArg("tz")) {
-      tzOffsetSec = server.arg("tz").toInt() * 60; // minutes to seconds
+      tzOffsetSec = server.arg("tz").toInt() * 60L; // minutes to seconds
     }
     struct timeval tv;
     tv.tv_sec = epoch + tzOffsetSec;
@@ -3203,14 +3397,25 @@ void handleSyncTime() {
 #define STATUS_LED 8 // ESP32-C3 SuperMini Onboard Blue LED
 bool oledConnected = false;
 
-// Function to shut down Wi-Fi completely after 1 minute to save battery
-void disableWiFi() {
+bool isOtaAuthorized() {
+  if (server.hasHeader("X-OTA-Pass") && server.header("X-OTA-Pass") == OTA_PASS) return true;
+  if (server.hasArg("pass") && server.arg("pass") == OTA_PASS) return true;
+  return false;
+}
+
+// Function to shut down Wi-Fi completely (manual sleep or 1-min idle) to save battery
+void disableWiFi(bool manual = false) {
   if (!wifiEnabled) return;
   wifiEnabled = false;
 
   Serial.println("\n==========================================");
-  Serial.println("[BATTERY SAVER] EXACT 1 MINUTE REACHED!");
-  Serial.println("[BATTERY SAVER] Turning OFF Wi-Fi completely...");
+  if (manual) {
+    Serial.println("[BATTERY SAVER] Manual Wi-Fi shutdown requested by user.");
+    Serial.println("[BATTERY SAVER] Turning OFF Wi-Fi (Turned Off by User)...");
+  } else {
+    Serial.println("[BATTERY SAVER] EXACT 1 MINUTE REACHED!");
+    Serial.println("[BATTERY SAVER] Turning OFF Wi-Fi (No Device Connected)...");
+  }
   Serial.println("==========================================");
 
   // 1. Stop all web & network services
@@ -3227,10 +3432,13 @@ void disableWiFi() {
   WiFi.mode(WIFI_OFF);
   esp_wifi_stop();
 
-  // 4. Turn off onboard Blue LED (HIGH = OFF on SuperMini)
+  // 4. Lower CPU frequency for real battery savings
+  setCpuFrequencyMhz(80);
+
+  // 5. Turn off onboard Blue LED (HIGH = OFF on SuperMini)
   digitalWrite(STATUS_LED, HIGH);
 
-  // 5. Visual confirmation banner on OLED screen for 2 seconds
+  // 6. Visual confirmation banner on OLED screen for 2 seconds
   if (oledConnected) {
     display.clearDisplay();
     display.drawRoundRect(4, 6, 120, 52, 6, SSD1306_WHITE);
@@ -3239,20 +3447,22 @@ void disableWiFi() {
     display.setCursor(38, 14);
     display.println("WIFI OFF");
     display.setCursor(8, 28);
-    display.println("No Device Connected");
+    display.println(manual ? "Turned Off by User" : "No Device Connected");
     display.setCursor(18, 42);
     display.println("Battery Mode ON");
     display.display();
     delay(2000);
   }
 
-  Serial.println("[BATTERY SAVER] Wi-Fi is now completely OFF.");
+  Serial.println("[BATTERY SAVER] Wi-Fi is now completely OFF (CPU @ 80MHz).");
   Serial.println("[BATTERY SAVER] To reconnect, power OFF and ON (restart) device.\n");
 }
 
 void setup() {
-  // Disable hardware brownout detector to prevent voltage dips from crashing RF
+#if DISABLE_BROWNOUT
+  // Optional: Disable hardware brownout detector only when running on unstable rails without bulk decoupling cap
   WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
+#endif
 
   Serial.begin(115200);
   delay(1000);
@@ -3301,6 +3511,9 @@ void setup() {
   IPAddress apIP = WiFi.softAPIP();
   dnsServer.start(DNS_PORT, "*", apIP);
 
+  const char *headerKeys[] = {"X-OTA-Pass"};
+  server.collectHeaders(headerKeys, 1);
+
   server.on("/", HTTP_GET, handleRoot);
   server.on("/set", HTTP_GET, handleSetFace);
   server.on("/setslides", HTTP_GET, handleSetSlides);
@@ -3313,18 +3526,38 @@ void setup() {
   server.on("/sleep", HTTP_GET, []() {
     server.send(200, "text/plain", "OK: Turning off WiFi to save battery");
     delay(200);
-    disableWiFi();
+    disableWiFi(true);
   });
 
-  // Web Browser OTA Route (Upload .bin binary directly via any web browser without external software)
+  // Protected Web Browser OTA Route (Requires OTA_PASS via X-OTA-Pass header or ?pass= arg)
+  static bool webOtaAuth = false;
+  static bool webOtaBegun = false;
   server.on("/update", HTTP_POST, []() {
+    if (!isOtaAuthorized() || !webOtaAuth) {
+      webOtaAuth = false;
+      webOtaBegun = false;
+      server.sendHeader("Connection", "close");
+      server.send(401, "text/plain", "Unauthorized: Invalid OTA password");
+      return;
+    }
+    bool ok = webOtaBegun && !Update.hasError();
+    webOtaAuth = false;
+    webOtaBegun = false;
     server.sendHeader("Connection", "close");
-    server.send(200, "text/plain", (Update.hasError()) ? "FAIL" : "OK");
-    delay(500);
-    ESP.restart();
+    server.send(ok ? 200 : 500, "text/plain", ok ? "OK" : "FAIL");
+    if (ok) {
+      delay(500);
+      ESP.restart();
+    }
   }, []() {
     HTTPUpload& upload = server.upload();
     if (upload.status == UPLOAD_FILE_START) {
+      webOtaAuth = isOtaAuthorized();
+      webOtaBegun = false;
+      if (!webOtaAuth) {
+        Serial.println("[WEB OTA] Rejected unauthorized upload attempt!");
+        return;
+      }
       Serial.printf("[WEB OTA] Starting update: %s\n", upload.filename.c_str());
       if (oledConnected) {
         display.clearDisplay();
@@ -3336,37 +3569,51 @@ void setup() {
         display.println("Please Wait...");
         display.display();
       }
-      if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+      webOtaBegun = Update.begin(UPDATE_SIZE_UNKNOWN);
+      if (!webOtaBegun) {
         Update.printError(Serial);
       }
     } else if (upload.status == UPLOAD_FILE_WRITE) {
-      if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
-        Update.printError(Serial);
+      if (webOtaAuth && webOtaBegun) {
+        if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+          Update.printError(Serial);
+        }
       }
     } else if (upload.status == UPLOAD_FILE_END) {
-      if (Update.end(true)) {
-        Serial.printf("[WEB OTA] Flash Success: %u bytes\n", upload.totalSize);
-        if (oledConnected) {
-          display.clearDisplay();
-          display.setCursor(18, 24);
-          display.println("UPDATE SUCCESS!");
-          display.setCursor(26, 40);
-          display.println("REBOOTING...");
-          display.display();
+      if (webOtaAuth && webOtaBegun) {
+        if (Update.end(true)) {
+          Serial.printf("[WEB OTA] Flash Success: %u bytes\n", upload.totalSize);
+          if (oledConnected) {
+            display.clearDisplay();
+            display.setCursor(18, 24);
+            display.println("UPDATE SUCCESS!");
+            display.setCursor(26, 40);
+            display.println("REBOOTING...");
+            display.display();
+          }
+        } else {
+          Update.printError(Serial);
         }
-      } else {
-        Update.printError(Serial);
       }
+    } else if (upload.status == UPLOAD_FILE_ABORTED) {
+      if (webOtaAuth && webOtaBegun) {
+        Update.abort();
+      }
+      webOtaAuth = false;
+      webOtaBegun = false;
     }
   });
 
-  server.onNotFound([]() { server.send(200, "text/html", INDEX_HTML); });
+  server.onNotFound([]() {
+    server.sendHeader("Location", "http://192.168.4.1/", true);
+    server.send(302, "text/plain", "");
+  });
   server.begin();
   Serial.println("[SERVER] Web Server started on port 80 with Web OTA!");
 
   // 4. ArduinoOTA Setup (PlatformIO direct wireless upload)
   ArduinoOTA.setHostname("mybot");
-  ArduinoOTA.setPassword("88888888");
+  ArduinoOTA.setPassword(OTA_PASS);
   ArduinoOTA.onStart([]() {
     Serial.println("[ARDUINO OTA] Start wireless flash...");
     if (oledConnected) {
@@ -3379,7 +3626,7 @@ void setup() {
     }
   });
   ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
-    int pct = progress / (total / 100);
+    int pct = (total > 0) ? (int)((progress * 100ULL) / total) : 0;
     if (oledConnected) {
       display.clearDisplay();
       display.setTextColor(SSD1306_WHITE);
@@ -3446,8 +3693,10 @@ void setup() {
     display.display();
   }
 
-  // Hold boot splash screen for 1.5 seconds before starting animation
-  lastAnimUpdate = millis() + 1500;
+  // Record boot timestamp so loop() holds the splash screen safely for 1.5s without millis() underflow
+  bootTime = millis();
+  lastAnimUpdate = bootTime;
+  faceStartTime = bootTime;
 
   Serial.println(
       "[READY] Broadcast active. Search for 'my bot' on your phone!");
@@ -3476,15 +3725,16 @@ void loop() {
       // DO NOT TURN OFF WI-FI! Keep it awake continuously!
       // Once client disconnects, give 1 minute (60s) buffer before sleeping.
       wifiOffTime = now + 60000;
-    } else if (now >= wifiOffTime) {
+    } else if ((long)(now - wifiOffTime) >= 0) {
       // No client connected for 1 full minute -> Turn OFF Wi-Fi to save battery!
-      disableWiFi();
+      disableWiFi(false);
     } else {
       // Status heartbeat every 3 seconds while waiting for clients
       static unsigned long lastLog = 0;
       if (now - lastLog >= 3000) {
         lastLog = now;
-        unsigned long secLeft = (now < wifiOffTime) ? (wifiOffTime - now) / 1000 : 0;
+        long rem = (long)(wifiOffTime - now);
+        unsigned long secLeft = (rem > 0) ? ((unsigned long)rem / 1000UL) : 0;
         Serial.printf("[WIFI ACTIVE] Stations: %d | Auto-off in: %luds (if no connection)\n",
                       stations, secLeft);
       }
@@ -3492,30 +3742,23 @@ void loop() {
   }
 
   // ==========================================
-  // 2. OLED Animation Update
+  // 2. OLED Animation Update (After 1.5s boot splash hold)
   // ==========================================
-  // Keep face animation natural (180ms per frame)
-  static unsigned long lastFaceFrame = 0;
-  if (now - lastFaceFrame >= 40) {
-    lastFaceFrame = now;
-    animFrame++;
-  }
+  if (now - bootTime >= 1500) {
+    // Advance discrete face/firework frame at natural pace
+    const unsigned long FACE_FRAME_MS = 140;
+    static unsigned long lastFaceFrame = 0;
+    if (now - lastFaceFrame >= FACE_FRAME_MS) {
+      lastFaceFrame = now;
+      animFrame++;
+    }
 
-  // Display refresh: butter-smooth 40ms (~25 FPS) for ALL animations & expressive emojis
-  int animInterval = 40;
-  if (now - lastAnimUpdate >= animInterval) {
-    lastAnimUpdate = now;
-    if (oledConnected) {
-      renderCurrentFace();
-
-      // Top-right corner indicators (shown on emoji faces, suppressed on clean clock/date):
-      if (wifiEnabled && currentFace != "time" && currentFace != "date" && currentFace != "clock" && currentFace != "ram" && currentFace != "diwali" && currentFace != "birthday" && currentFace != "torch") {
-        if (WiFi.softAPgetStationNum() > 0) {
-          display.fillCircle(124, 4, 2, SSD1306_WHITE);
-        } else if ((animFrame % 4) < 2) {
-          display.fillCircle(124, 4, 2, SSD1306_WHITE);
-        }
-        display.display();
+    // Refresh OLED display at ~25 FPS (40ms) for smooth rolling seconds, slide transitions & millis() animations
+    const unsigned long ANIM_INTERVAL_MS = 40;
+    if (now - lastAnimUpdate >= ANIM_INTERVAL_MS) {
+      lastAnimUpdate = now;
+      if (oledConnected) {
+        renderCurrentFace();
       }
     }
   }
