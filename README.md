@@ -77,12 +77,19 @@ Every emotion features organic micro-animations, lifelike eye physics, dynamic g
 
 ---
 
-### 🔦 5. Torch / Flashlight Mode
+### 🌡️ 5. Live Temperature & Battery Telemetry (10k NTC + VDR)
+* **10k NTC Thermistor (`GPIO 3`):** Oversampled (16x) + EMA-smoothed ambient temperature in `°C` with Steinhart-Hart Beta equation (`B = 3950K`).
+* **Battery % & Voltage Monitor (`GPIO 4`):** `100kΩ + 100kΩ` voltage divider with a piecewise Li-Ion/LiPo discharge lookup curve (`0–100%`).
+* **OLED & Web UI Display:** Dedicated **Temp & Battery** OLED screen (usable in Slideshow too) plus live telemetry pills at the top of the Web Dashboard.
+
+---
+
+### 🔦 6. Torch / Flashlight Mode
 * 100% full-screen pure white illumination at maximum OLED brightness (ideal as a nightlight or OLED pixel tester).
 
 ---
 
-### 🌐 6. Web Controller & Battery Optimization
+### 🌐 7. Web Controller & Battery Optimization
 * **Dark Neumorphic Web App:** Built-in web dashboard accessible from any phone or PC.
 * **Captive Portal:** Auto-opens the control page on smartphones upon connecting to Wi-Fi.
 * **Smart Battery Saver:** Wi-Fi automatically sleeps if no client is connected to preserve battery.
@@ -97,18 +104,22 @@ Every emotion features organic micro-animations, lifelike eye physics, dynamic g
 | :--- | :--- | :--- |
 | **Microcontroller** | ESP32-C3 SuperMini | 160MHz RISC-V, 4MB Flash, Wi-Fi 4 + BLE 5 |
 | **Display** | 0.96" I2C OLED (SSD1306) | 128x64 Monochrome (White or Blue) |
+| **Temp Sensor** | 10kΩ NTC Thermistor + 10kΩ Resistor | Ambient temperature sensing on `GPIO 3` |
+| **Battery VDR** | 2x 100kΩ Resistors (+ optional 100nF Cap) | Battery voltage & percentage divider on `GPIO 4` |
 | **Power Supply** | 3.7V LiPo or USB-C (5V) | Portable battery or desktop cable |
 | **Jumper Wires** | 4-Pin Ribbon / Solid Core | Short wiring for compact enclosure |
 
 ### Pinout Connection Table
 ```
-  ESP32-C3 SuperMini                0.96" SSD1306 OLED (I2C)
-┌────────────────────┐             ┌────────────────────────┐
-│               3.3V │────────────>│ VCC                    │
-│                GND │────────────>│ GND                    │
-│             GPIO 6 │────────────>│ SDA                    │
-│             GPIO 7 │────────────>│ SCL                    │
-└────────────────────┘             └────────────────────────┘
+  ESP32-C3 SuperMini                Peripherals
+┌────────────────────┐             ┌──────────────────────────┐
+│               3.3V │────────────>│ OLED VCC & 10kΩ NTC Pull │
+│                GND │────────────>│ OLED GND, NTC & VDR GND  │
+│             GPIO 6 │────────────>│ OLED SDA                 │
+│             GPIO 7 │────────────>│ OLED SCL                 │
+│             GPIO 3 │────────────>│ 10k NTC Divider Midpoint │
+│             GPIO 4 │────────────>│ Battery 100k/100k VDR    │
+└────────────────────┘             └──────────────────────────┘
 ```
 > [!NOTE]
 > The ESP32-C3 SuperMini I2C bus runs at **400 kHz Fast Mode** for crisp 25 FPS animation rendering.
@@ -192,8 +203,17 @@ pio run -e esp32-c3-ota -t upload
 ├── README.md                # Documentation & setup guide
 ├── min_spiffs.csv           # Dual 1.9MB OTA partition table
 ├── platformio.ini           # PlatformIO build configuration
-└── src
-    └── main.cpp             # Complete firmware & vector animation engine
+├── include/
+│   ├── config.h             # Hardware pinout, Wi-Fi/OTA credentials, sensor calibration
+│   ├── app_state.h          # Shared structs, extern state & module prototypes
+│   └── web_ui.h             # Standalone Web Dashboard (HTML + CSS + JS in PROGMEM)
+└── src/
+    ├── main.cpp             # Core setup(), loop(), display router, ArduinoOTA & Wi-Fi manager
+    ├── sensors.cpp          # 10k NTC thermistor & Battery VDR ADC sampling + Li-Ion % curve
+    ├── clock_ui.cpp         # Built-in Adafruit GFX Clock & Date slides with rolling seconds
+    ├── faces_emojis.cpp     # 12 animated robot/pet faces, Birthday, Torch & Temp/Bat screen
+    ├── faces_festive.cpp    # Diwali Diya/Rangoli, Lord Ram archery & Fireworks animations
+    └── web_server.cpp       # HTTP API handlers, NVS persistence & protected Web OTA
 ```
 
 ---
