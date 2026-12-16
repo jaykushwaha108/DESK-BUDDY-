@@ -1,8 +1,9 @@
 #include "app_state.h"
 
 // Piecewise Li-Ion/LiPo Voltage-to-Percentage Lookup Table
+// Calibrated for TP4056 full-charge blue LED threshold (4.10V = 100%)
 int calcBatteryPercent(float v) {
-  static const float volts[] = { 4.20f, 4.06f, 3.98f, 3.92f, 3.87f, 3.82f, 3.79f, 3.75f, 3.70f, 3.60f, 3.30f };
+  static const float volts[] = { 4.10f, 4.00f, 3.93f, 3.87f, 3.82f, 3.77f, 3.73f, 3.69f, 3.64f, 3.55f, 3.30f };
   static const int pcts[]    = { 100,   90,    80,    70,    60,    50,    40,    30,    20,    10,    0 };
   const int n = sizeof(volts) / sizeof(volts[0]);
 
